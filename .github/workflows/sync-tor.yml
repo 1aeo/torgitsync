@@ -10,6 +10,16 @@ on:
         required: false
         default: false
         type: boolean
+      force_mr_branch:
+        description: 'Optional mr/<slug> branch name (without mr/ prefix) to update via --force-with-lease'
+        required: false
+        default: ''
+        type: string
+      force_mr_expected_gitlab_sha:
+        description: 'Expected 40-hex SHA currently on the GitLab fork branch for --force-with-lease'
+        required: false
+        default: ''
+        type: string
   repository_dispatch:
     types: [sync-tor]
 
@@ -33,6 +43,9 @@ jobs:
           GL_PAT: ${{ secrets.TOR_SYNC_GITLAB_PAT }}
           GL_FORK_PATH: ${{ vars.TOR_GITLAB_FORK_PATH || secrets.TOR_GITLAB_FORK_PATH }}
           DRY_RUN: ${{ inputs.dry_run || false }}
+          FORCE_MR_BRANCH: ${{ inputs.force_mr_branch || '' }}
+          FORCE_MR_EXPECTED_SHA: ${{ inputs.force_mr_expected_gitlab_sha || '' }}
+          ALLOWED_THIRD_PARTY_COMMITS: ${{ vars.TOR_ALLOWED_THIRD_PARTY_COMMITS || '' }}
         run: |
           set -euo pipefail
 
@@ -43,6 +56,21 @@ jobs:
           if [[ ! "$GH_REPO" =~ ^1aeo/[A-Za-z0-9_.-]+$ ]]; then
             echo "::error::TOR_GITHUB_REPO must name a repository owned by 1aeo."
             exit 1
+          fi
+          if [ -n "${FORCE_MR_BRANCH:-}" ] || [ -n "${FORCE_MR_EXPECTED_SHA:-}" ]; then
+            if [ -z "${FORCE_MR_BRANCH:-}" ] || [ -z "${FORCE_MR_EXPECTED_SHA:-}" ]; then
+              echo "::error::Both force_mr_branch and force_mr_expected_gitlab_sha are required together."
+              exit 1
+            fi
+            if [[ ! "$FORCE_MR_BRANCH" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$ ]] ||
+               [[ "$FORCE_MR_BRANCH" =~ ^(main|HEAD|maint-.*|release-.*)$ ]]; then
+              echo "::error::Invalid force_mr_branch '${FORCE_MR_BRANCH}'."
+              exit 1
+            fi
+            if [[ ! "$FORCE_MR_EXPECTED_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "::error::force_mr_expected_gitlab_sha must be a lowercase 40-hex commit SHA."
+              exit 1
+            fi
           fi
 
           DRY_FLAG=""
@@ -161,6 +189,7 @@ jobs:
             # Inspect every outgoing commit, including content removed again later.
             # Do not echo offending content or identities into public CI logs.
             if ! python3 - "$best_mb" "$ref" <<'PY'
+          import os
           import pathlib
           import re
           import subprocess
@@ -169,13 +198,28 @@ jobs:
           def git(*args):
               return subprocess.check_output(["git", *args])
 
+          allowed_shas = set()
+          allowed_raw = os.environ.get("ALLOWED_THIRD_PARTY_COMMITS", "").strip()
+          if allowed_raw:
+              for item in re.split(r"[\s,]+", allowed_raw):
+                  if not item:
+                      continue
+                  if not re.fullmatch(r"[0-9a-f]{40}", item):
+                      sys.exit("::error::Malformed SHA in TOR_ALLOWED_THIRD_PARTY_COMMITS")
+                  allowed_shas.add(item)
+
           leak = re.compile(rb"/Users/|/home/|Mac-Studio|\.local>|Claude-Session:|Co-[Aa]uthored-[Bb]y:.*(?:Claude|Cursor|Antigravity|noreply@anthropic\.com|cursoragent@cursor\.com)")
           # PATCH-STACK.md commits 18/19 are private-canary-only, regardless of branch name.
-          private_canary = re.compile(rb"relay_create_cell_source_total|relay_begindir_cell_source_total|relay_hsdir_fetch_descriptor_total")
+          private_canary = re.compile(rb"\b(?:relay_create_cell_source_total|relay_begindir_cell_source_total|relay_hsdir_fetch_descriptor_total)\b")
           for sha in git("rev-list", f"{sys.argv[1]}..{sys.argv[2]}").split():
               sha = sha.decode("ascii")
               identity = git("show", "-s", "--format=%an <%ae>%n%cn <%ce>", sha).splitlines()
-              if identity != [b"1aeo <github@1aeo.com>"] * 2:
+              if len(identity) != 2:
+                  sys.exit(f"::error::Commit {sha}: invalid author/committer identity")
+              author, committer = identity
+              if committer != b"1aeo <github@1aeo.com>" or (
+                  author != b"1aeo <github@1aeo.com>" and sha not in allowed_shas
+              ):
                   sys.exit(f"::error::Commit {sha}: invalid author/committer identity")
               if leak.search(git("show", "-s", "--format=%B", sha)):
                   sys.exit(f"::error::Commit {sha}: private metadata in commit message")
@@ -183,7 +227,7 @@ jobs:
               if not parents:
                   parents = [subprocess.check_output(["git", "hash-object", "-w", "-t", "tree", "--stdin"], input=b"").decode().strip()]
               for parent in parents:
-                  for raw in git("diff", "--name-only", "--no-renames", "--diff-filter=ACMT", "-z", parent, sha).split(b"\0"):
+                  for raw in git("diff", "--name-only", "--no-renames", "--diff-filter=ACMRT", "-z", parent, sha).split(b"\0"):
                       path = pathlib.PurePosixPath(raw.decode("utf-8", "surrogateescape"))
                       if set(path.parts) & {"AGENTS.md", "CLAUDE.md", ".claude", ".cursor", ".gemini", ".codex"} or path.suffix.lower() in {".csv", ".npz", ".deb", ".ddeb"} or path.name.startswith("perf.data") or ".pcap" in path.name.lower():
                           sys.exit(f"::error::Commit {sha}: forbidden agent or raw artifact path")
@@ -228,7 +272,7 @@ jobs:
               c_files=()
               while IFS= read -r f; do
                 [ -n "$f" ] && c_files+=("$f")
-              done < <(git diff --name-only --diff-filter=ACMR "${best_mb}..HEAD" -- '*.[ch]' '*.inc')
+              done < <(git diff --name-only --diff-filter=ACMRT "${best_mb}..HEAD" -- '*.[ch]' '*.inc')
               if [ "${#c_files[@]}" -gt 0 ]; then
                 perl "$checks_dir/scripts/maint/checkSpace.pl" -C "${c_files[@]}" || exit 1
               fi
@@ -236,7 +280,7 @@ jobs:
               changes_files=()
               while IFS= read -r f; do
                 [ -n "$f" ] && changes_files+=("$f")
-              done < <(git diff --name-only --diff-filter=ACMR "${best_mb}..HEAD" -- 'changes/*')
+              done < <(git diff --name-only --diff-filter=ACMRT "${best_mb}..HEAD" -- 'changes/*')
               if [ "${#changes_files[@]}" -gt 0 ]; then
                 python3 -I "$checks_dir/scripts/maint/lintChanges.py" "${changes_files[@]}" || exit 1
               fi
@@ -253,7 +297,12 @@ jobs:
             fi
 
             echo "Syncing ${GH_REPO}:mr/${branch} -> gitlab:${GL_FORK_CLEAN}:${branch}"
-            if ! git push ${DRY_FLAG:+"$DRY_FLAG"} gitlab "refs/remotes/github-mr/${branch}:refs/heads/${branch}"; then
+            if [ -n "${FORCE_MR_BRANCH:-}" ] && [ "$branch" = "${FORCE_MR_BRANCH}" ]; then
+              if ! git push ${DRY_FLAG:+"$DRY_FLAG"} "--force-with-lease=refs/heads/${branch}:${FORCE_MR_EXPECTED_SHA}" gitlab "refs/remotes/github-mr/${branch}:refs/heads/${branch}"; then
+                echo "::error::mr/${branch}: --force-with-lease failed; GitLab branch does not match expected SHA."
+                mr_failed=1
+              fi
+            elif ! git push ${DRY_FLAG:+"$DRY_FLAG"} gitlab "refs/remotes/github-mr/${branch}:refs/heads/${branch}"; then
               echo "::error::mr/${branch}: push failed; reconcile any GitLab-side changes before retrying. No forced MR updates."
               mr_failed=1
             fi

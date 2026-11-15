@@ -28,8 +28,9 @@ The local `tor.git/hooks/pre-push` links to [hooks/tor-pre-push](hooks/tor-pre-p
 | `TOR_SYNC_GITLAB_PAT` | When GitLab fork ready | GitLab Personal or Project Access Token with `write_repository` |
 | `TOR_GITLAB_USER` | Optional | GitLab username (defaults to `oauth2`, which works for all GitLab PATs) |
 
-Optional repository variable:
+Optional repository variables:
 - `TOR_GITHUB_REPO` (defaults to `1aeo/tor`)
+- `TOR_ALLOWED_THIRD_PARTY_COMMITS` (whitespace/comma-separated 40-hex commit SHAs whose preserved third-party author identity is permitted when committer is `1aeo <github@1aeo.com>`)
 
 ### Configure Secrets via `gh` (as user `1aeo`)
 
@@ -51,7 +52,7 @@ GH_TOKEN="$(gh auth token -u 1aeo)" gh workflow run sync-tor.yml -R 1aeo/torgits
 GH_TOKEN="$(gh auth token -u 1aeo)" gh run watch -R 1aeo/torgitsync
 ```
 
-If a GitLab MR branch diverges, fetch and review its changes before reconciling the source branch. The scheduled sync never force-updates an MR branch. Naming a ref after a release tag cannot be reconstructed from Git ancestry; use the worktree helper to select a supported development base.
+If a GitLab MR branch diverges, fetch and review its changes before reconciling the source branch. The scheduled sync never force-updates an MR branch. After reviewing and intentionally rebasing an MR branch, pass `force_mr_branch=<slug>` and `force_mr_expected_gitlab_sha=<40-hex>` on `workflow_dispatch` to update atomically via `--force-with-lease`. Naming a ref after a release tag cannot be reconstructed from Git ancestry; use the worktree helper to select a supported development base.
 
 ## Local verification
 

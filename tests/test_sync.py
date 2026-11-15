@@ -81,12 +81,11 @@ os.execv(os.environ['REAL_GIT'], [os.environ['REAL_GIT'], *args])
         self.git(repo, "add", "-A")
         self.git(repo, "commit", "-m", message)
 
-    def run_sync(self, branch="feature", **extra_env):
-        self.git(self.topic, "push", str(self.github), f"HEAD:refs/heads/mr/{branch}")
-        runner = self.root / "runner"
-        runner.mkdir()
-        temp = self.root / "runner-temp"
-        temp.mkdir()
+    def run_sync(self, branch="feature", force_github=False, **extra_env):
+        push_args = ["push", "--force"] if force_github else ["push"]
+        self.git(self.topic, *push_args, str(self.github), f"HEAD:refs/heads/mr/{branch}")
+        runner = Path(tempfile.mkdtemp(dir=self.root, prefix="runner-"))
+        temp = Path(tempfile.mkdtemp(dir=self.root, prefix="runner-temp-"))
         env = {**os.environ, "FIXTURES": str(self.root), "REAL_GIT": GIT,
                "PATH": f"{self.bin}:{os.environ['PATH']}", "RUNNER_TEMP": str(temp),
                "GH_PAT": "fake-github-token", "GH_REPO": "1aeo/tor",
@@ -226,6 +225,44 @@ os.execv(os.environ['REAL_GIT'], [os.environ['REAL_GIT'], *args])
         result = self.run_sync()
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(old, self.git(self.fork, "rev-parse", "feature").stdout.strip())
+
+    def test_rebased_mr_updates_only_with_matching_force_lease_sha(self):
+        self.write(self.topic, "src/example.c", "int v1;\n")
+        self.commit(self.topic, "v1")
+        self.assertEqual(self.run_sync().returncode, 0)
+        old = self.git(self.fork, "rev-parse", "feature").stdout.strip()
+        self.git(self.topic, "reset", "--hard", "HEAD^")
+        self.write(self.topic, "src/example.c", "int v2;\n")
+        self.commit(self.topic, "v2")
+        rebased = self.git(self.topic, "rev-parse", "HEAD").stdout.strip()
+        # Wrong expected SHA is rejected without overwriting the fork branch.
+        wrong = self.run_sync(force_github=True, FORCE_MR_BRANCH="feature", FORCE_MR_EXPECTED_SHA="0" * 40)
+        self.assertNotEqual(wrong.returncode, 0)
+        self.assertEqual(old, self.git(self.fork, "rev-parse", "feature").stdout.strip())
+        # Exact expected GitLab SHA updates cleanly via --force-with-lease.
+        ok = self.run_sync(force_github=True, FORCE_MR_BRANCH="feature", FORCE_MR_EXPECTED_SHA=old)
+        self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
+        self.assertEqual(rebased, self.git(self.fork, "rev-parse", "feature").stdout.strip())
+
+    def test_allowlisted_third_party_author_is_preserved(self):
+        self.write(self.topic, "src/example.c", "int upstream_patch;\n")
+        self.git(self.topic, "add", "-A")
+        self.git(self.topic, "commit", "--author=Third Party <dev@torproject.org>", "-m", "Upstream authorship")
+        sha = self.git(self.topic, "rev-parse", "HEAD").stdout.strip()
+        self.assert_rejected(self.run_sync())
+        allowed = self.run_sync(ALLOWED_THIRD_PARTY_COMMITS=sha)
+        self.assertEqual(allowed.returncode, 0, allowed.stdout + allowed.stderr)
+        self.assertEqual(sha, self.git(self.fork, "rev-parse", "feature").stdout.strip())
+        # Foreign committer is still rejected even when commit SHA is allowlisted.
+        self.git(self.topic, "reset", "--hard", "HEAD^")
+        self.git(self.topic, "config", "user.name", "Third Party")
+        self.git(self.topic, "config", "user.email", "dev@torproject.org")
+        self.write(self.topic, "src/example.c", "int foreign_committer;\n")
+        self.commit(self.topic)
+        foreign_sha = self.git(self.topic, "rev-parse", "HEAD").stdout.strip()
+        rejected = self.run_sync(branch="foreign", ALLOWED_THIRD_PARTY_COMMITS=foreign_sha)
+        self.assertNotEqual(rejected.returncode, 0)
+        self.assertNotEqual(self.git(self.fork, "show-ref", "--verify", "refs/heads/foreign", check=False).returncode, 0)
 
 
 if __name__ == "__main__":
